@@ -24,12 +24,6 @@ services:
         target: /mnt/data
         bind:
           create_host_path: false
-      - type: bind
-        source: ${DRIVE_WATCH_PATH}
-        target: /mnt/watch
-        read_only: true
-        bind:
-          create_host_path: false
     ports:
       - "${DRIVE_HOST}:${DRIVE_PORT}:8080"
     restart: unless-stopped

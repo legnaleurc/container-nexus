@@ -12,7 +12,6 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
-    UV_NO_BINARY_PACKAGE=pymediainfo \
     UV_PROJECT_ENVIRONMENT=/opt/venv
 
 ARG DRIVE_REPO=https://github.com/legnaleurc/wcpan.drive.git
@@ -32,10 +31,14 @@ RUN uv sync --frozen --no-dev --no-editable \
 
 FROM python:3.14-slim-trixie
 
+# The server probes media with the MediaInfo CLI, which reads the backend's
+# bytes over loopback HTTP: it needs MediaInfoLib 25.04 or later built with
+# curl, as Debian's is. The server checks this again at startup.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    libmediainfo0v5 && \
-    rm -rf /var/lib/apt/lists/*
+    mediainfo && \
+    rm -rf /var/lib/apt/lists/* && \
+    mediainfo --Version
 
 COPY --from=build /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
