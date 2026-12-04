@@ -3,14 +3,16 @@ services:
     image: neilpang/acme.sh:latest
     container_name: acme
     restart: unless-stopped
-    pid: host  # Share host PID namespace so we can send signals to nginx
+
+    # Default bridge network. The synology_dsm deploy hook reaches the DSM
+    # web API on the NAS through host.docker.internal (Docker 20.10+).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
     # Run as root (Synology Container Manager default)
     user: root
 
-    # Custom entrypoint for auto-configuration
-    # Note: We override entrypoint because we need to run setup logic before starting daemon
-    # Our startup.sh calls 'exec /entry.sh daemon' at the end to properly start acme.sh
+    # startup.sh reports certificate status, then runs 'exec /entry.sh daemon'
     entrypoint: ["/scripts/startup.sh"]
 
     environment:
@@ -19,24 +21,27 @@ services:
       - CF_Account_ID=${CF_ACCOUNT_ID:-}
       - CF_Zone_ID=${CF_ZONE_ID:-}
 
-      # Domain configuration
-      - DOMAIN=${DOMAIN}
-      - WILDCARD_DOMAIN=${WILDCARD_DOMAIN}
+      # Account email
       - EMAIL=${EMAIL}
 
       # Certificate configuration
-      - CERT_KEY_LENGTH=${CERT_KEY_LENGTH}
+      - CERT_KEY_LENGTH=${CERT_KEY_LENGTH:-2048}
       - CA_SERVER=${CA_SERVER:-letsencrypt}
 
-      # Synology configuration
-      - SYNO_CERT_ID=${SYNO_CERT_ID}
-      - SYNO_CERT_ROOT=${SYNO_CERT_ROOT}
-      - SYNO_CERT_ARCHIVE=${SYNO_CERT_ARCHIVE}
-      - SYNO_CERT_DEFAULT=${SYNO_CERT_DEFAULT}
+      # Synology DSM API (synology_dsm deploy hook)
+      # SYNO_CERTIFICATE and SYNO_CREATE are set per domain by
+      # deploy-domain.sh; never set them here.
+      - SYNO_USERNAME=${SYNO_USERNAME}
+      - SYNO_PASSWORD=${SYNO_PASSWORD}
+      - SYNO_TOTP_SECRET=${SYNO_TOTP_SECRET:-}
+      - SYNO_SCHEME=${SYNO_SCHEME:-http}
+      - SYNO_HOSTNAME=${SYNO_HOSTNAME:-host.docker.internal}
+      - SYNO_PORT=${SYNO_PORT:-5000}
 
       # Logging
       - LOG_FILE=${LOG_FILE}
-      - LOG_LEVEL=${LOG_LEVEL}
+      # Not LOG_LEVEL: acme.sh reads that name as a number (1 or 2)
+      - SCRIPT_LOG_LEVEL=${LOG_LEVEL:-info}
 
       # acme.sh configuration
       - LE_CONFIG_HOME=/acme.sh
@@ -54,21 +59,6 @@ services:
       - type: bind
         source: ./scripts
         target: /scripts
-        read_only: true
-        bind:
-          create_host_path: false
-
-      # Synology certificate directory (read-write for deployment)
-      - type: bind
-        source: /usr/syno/etc/certificate
-        target: /usr/syno/etc/certificate
-        bind:
-          create_host_path: false
-
-      # nginx PID file — needed to send SIGHUP for cert reload (requires pid:host)
-      - type: bind
-        source: /run/nginx.pid
-        target: /run/nginx.pid
         read_only: true
         bind:
           create_host_path: false
@@ -92,6 +82,3 @@ services:
       driver: journald
       options:
         tag: acme-acme
-
-    # Optional: Network mode host if DNS resolution issues occur
-    # network_mode: host

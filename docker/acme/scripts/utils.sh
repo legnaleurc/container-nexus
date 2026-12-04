@@ -8,9 +8,16 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
+# Name of the legacy file-copy hook registered by older versions of this setup
+LEGACY_HOOK_SCRIPT="deploy-to-synology.sh"
+
+# acme.sh prefix/suffix for base64-encoded values in domain conf files
+B64_START="__ACME_BASE64__START_"
+B64_END="__ACME_BASE64__END_"
+
 # Get current log level from environment or default to INFO
 get_log_level() {
-    case "${LOG_LEVEL:-info}" in
+    case "${SCRIPT_LOG_LEVEL:-info}" in
         debug) echo 0 ;;
         info)  echo 1 ;;
         warn)  echo 2 ;;
@@ -30,7 +37,6 @@ log() {
     _log_timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     _log_file="${LOG_FILE:-/logs/acme.log}"
 
-    # Determine log level number (hardcoded to avoid variable issues)
     case "$_log_level" in
         debug) _log_level_num=0; _log_color=$BLUE ;;
         info)  _log_level_num=1; _log_color=$GREEN ;;
@@ -39,26 +45,14 @@ log() {
         *)     _log_level_num=1; _log_color=$NC ;;
     esac
 
-    # Only log if level is high enough
-    # Ensure both values are numeric before comparison
-    case "$_log_level_num" in
-        ''|*[!0-9]*) _log_level_num=1 ;;
-    esac
     case "$CURRENT_LOG_LEVEL" in
         ''|*[!0-9]*) CURRENT_LOG_LEVEL=1 ;;
     esac
 
     if [ "$_log_level_num" -ge "$CURRENT_LOG_LEVEL" ]; then
-        # Convert level to uppercase (POSIX way)
         _log_level_upper=$(echo "$_log_level" | tr '[:lower:]' '[:upper:]')
-
-        # Format log message
         _log_msg="[$_log_timestamp] [$_log_level_upper] $_log_message"
-
-        # Output to console with color
         printf "%b\n" "${_log_color}${_log_msg}${NC}"
-
-        # Append to log file (without color codes)
         echo "$_log_msg" >> "$_log_file"
     fi
 }
@@ -66,148 +60,178 @@ log() {
 # validate_env() - Check required environment variables
 # Usage: validate_env VAR1 VAR2 VAR3
 validate_env() {
-    missing=""
+    _missing=""
 
-    for var in "$@"; do
-        eval value=\$$var
-        if [ -z "$value" ]; then
-            if [ -z "$missing" ]; then
-                missing="$var"
-            else
-                missing="$missing $var"
-            fi
+    for _var in "$@"; do
+        eval _value=\$$_var
+        if [ -z "$_value" ]; then
+            _missing="${_missing:+$_missing }$_var"
         fi
     done
 
-    if [ -n "$missing" ]; then
-        log "error" "Missing required environment variables: $missing"
+    if [ -n "$_missing" ]; then
+        log "error" "Missing required environment variables: $_missing"
         return 1
     fi
 
     return 0
+}
+
+# cert_home() - acme.sh data directory holding one folder per certificate
+cert_home() {
+    printf '%s' "${LE_CONFIG_HOME:-/acme.sh}"
+}
+
+# validate_domain() - Reject names that could escape the certificate directory
+# Usage: validate_domain example.com || exit 1
+validate_domain() {
+    case "$1" in
+        ''|*/*|.*|*..*|-*)
+            log "error" "Invalid domain: '$1'"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# resolve_cert() - Locate the acme.sh certificate folder for a domain
+# Usage: resolve_cert <domain> [rsa|ecc]
+# Sets: CERT_DIR, CERT_CONF, KEY_FLAG ("" or "--ecc"), KEY_TYPE (RSA or ECC)
+resolve_cert() {
+    _rc_domain=$1
+    _rc_pref=$2
+    _rc_rsa="$(cert_home)/$_rc_domain"
+    _rc_ecc="$(cert_home)/${_rc_domain}_ecc"
+
+    CERT_DIR=""
+    CERT_CONF=""
+    KEY_FLAG=""
+    KEY_TYPE=""
+
+    case "$_rc_pref" in
+        rsa)
+            [ -d "$_rc_rsa" ] && CERT_DIR=$_rc_rsa
+            ;;
+        ecc)
+            [ -d "$_rc_ecc" ] && CERT_DIR=$_rc_ecc
+            ;;
+        *)
+            if [ -d "$_rc_rsa" ] && [ -d "$_rc_ecc" ]; then
+                log "error" "Both RSA and ECC certificates exist for $_rc_domain"
+                log "error" "Pass --rsa or --ecc to choose one"
+                return 1
+            elif [ -d "$_rc_rsa" ]; then
+                CERT_DIR=$_rc_rsa
+            elif [ -d "$_rc_ecc" ]; then
+                CERT_DIR=$_rc_ecc
+            fi
+            ;;
+    esac
+
+    if [ -z "$CERT_DIR" ]; then
+        log "error" "No ${_rc_pref:+$_rc_pref }certificate found for $_rc_domain in $(cert_home)"
+        return 1
+    fi
+
+    if [ "$CERT_DIR" = "$_rc_ecc" ]; then
+        KEY_FLAG="--ecc"
+        KEY_TYPE="ECC"
+    else
+        KEY_TYPE="RSA"
+    fi
+    CERT_CONF="$CERT_DIR/$_rc_domain.conf"
+    return 0
+}
+
+# read_conf_value() - Read a key from an acme.sh conf file, decoding base64 values
+# Usage: value=$(read_conf_value /path/to/domain.conf Le_DeployHook)
+read_conf_value() {
+    _rv_conf=$1
+    _rv_key=$2
+
+    [ -f "$_rv_conf" ] || return 0
+
+    _rv_value=$(grep "^${_rv_key}=" "$_rv_conf" | tail -n 1)
+    _rv_value=${_rv_value#*=}
+    _rv_value=$(printf '%s' "$_rv_value" | sed "s/^'//; s/'\$//")
+
+    case "$_rv_value" in
+        "$B64_START"*"$B64_END")
+            _rv_value=${_rv_value#"$B64_START"}
+            _rv_value=${_rv_value%"$B64_END"}
+            _rv_value=$(printf '%s\n' "$_rv_value" | openssl base64 -d -A 2>/dev/null)
+            ;;
+    esac
+
+    printf '%s' "$_rv_value"
+}
+
+# has_legacy_renew_hook() - True if the conf still runs the old file-copy hook
+# Usage: if has_legacy_renew_hook /path/to/domain.conf; then ...
+has_legacy_renew_hook() {
+    case "$(read_conf_value "$1" Le_RenewHook)" in
+        *"$LEGACY_HOOK_SCRIPT"*) return 0 ;;
+    esac
+    return 1
+}
+
+# remove_legacy_renew_hook() - Drop the old file-copy renew hook from a conf file
+# Only removes Le_RenewHook when it points at the legacy script.
+remove_legacy_renew_hook() {
+    _rl_conf=$1
+
+    has_legacy_renew_hook "$_rl_conf" || return 0
+
+    sed '/^Le_RenewHook=/d' "$_rl_conf" > "$_rl_conf.tmp" &&
+        cat "$_rl_conf.tmp" > "$_rl_conf" &&
+        rm -f "$_rl_conf.tmp"
+}
+
+# clear_saved_create() - Drop saved "create if missing" settings from a conf file
+# The synology_dsm hook reads SAVED_SYNO_CREATE and migrates legacy SYNO_Create
+# keys. Clearing them keeps creation limited to runs that export SYNO_CREATE.
+clear_saved_create() {
+    _cc_conf=$1
+
+    [ -f "$_cc_conf" ] || return 0
+    grep -q -e '^SAVED_SYNO_CREATE=' -e '^SAVED_SYNO_Create=' -e '^SYNO_Create=' "$_cc_conf" || return 0
+
+    sed -e '/^SAVED_SYNO_CREATE=/d' -e '/^SAVED_SYNO_Create=/d' -e '/^SYNO_Create=/d' \
+        "$_cc_conf" > "$_cc_conf.tmp" &&
+        cat "$_cc_conf.tmp" > "$_cc_conf" &&
+        rm -f "$_cc_conf.tmp"
+}
+
+# find_description_owner() - Print the domain whose saved DSM description matches
+# Usage: owner=$(find_description_owner "<description>" [<conf to skip>])
+find_description_owner() {
+    _fd_desc=$1
+    _fd_skip=$2
+
+    list_cert_confs | while read -r _fd_domain _fd_conf; do
+        [ "$_fd_conf" = "$_fd_skip" ] && continue
+        if [ "$(read_conf_value "$_fd_conf" SAVED_SYNO_CERTIFICATE)" = "$_fd_desc" ]; then
+            printf '%s\n' "$(basename "$(dirname "$_fd_conf")")"
+            break
+        fi
+    done
+}
+
+# list_cert_confs() - Print "<domain> <conf path>" for every active certificate
+list_cert_confs() {
+    for _lc_dir in "$(cert_home)"/*/; do
+        [ -d "$_lc_dir" ] || continue
+        _lc_name=$(basename "$_lc_dir")
+        _lc_domain=${_lc_name%_ecc}
+        _lc_conf="$_lc_dir$_lc_domain.conf"
+        [ -f "$_lc_conf" ] || continue
+        printf '%s %s\n' "$_lc_domain" "$_lc_conf"
+    done
 }
 
 # get_cert_expiry() - Parse certificate expiration date
 # Usage: expiry=$(get_cert_expiry /path/to/cert.pem)
 get_cert_expiry() {
-    cert_file=$1
-
-    if [ ! -f "$cert_file" ]; then
-        log "error" "Certificate file not found: $cert_file"
-        return 1
-    fi
-
-    openssl x509 -in "$cert_file" -noout -enddate 2>/dev/null | cut -d= -f2
+    [ -f "$1" ] || return 1
+    openssl x509 -in "$1" -noout -enddate 2>/dev/null | cut -d= -f2
 }
-
-# check_cert_needs_renewal() - Compare against RENEW_CHECK_DAYS
-# Usage: if check_cert_needs_renewal /path/to/cert.pem; then ...
-check_cert_needs_renewal() {
-    cert_file=$1
-    check_days=${RENEW_CHECK_DAYS:-30}
-
-    expiry_date=$(get_cert_expiry "$cert_file")
-    if [ -z "$expiry_date" ]; then
-        return 1
-    fi
-
-    expiry_epoch=$(date -d "$expiry_date" +%s 2>/dev/null || date -j -f "%b %d %H:%M:%S %Y %Z" "$expiry_date" +%s 2>/dev/null)
-    if [ -z "$expiry_epoch" ]; then
-        log "error" "Could not parse certificate expiry date"
-        return 1
-    fi
-
-    current_epoch=$(date +%s)
-    days_until_expiry=$(( (expiry_epoch - current_epoch) / 86400 ))
-
-    log "info" "Certificate expires in $days_until_expiry days"
-
-    if [ "$days_until_expiry" -le "$check_days" ]; then
-        log "warn" "Certificate needs renewal (expires in $days_until_expiry days, threshold: $check_days days)"
-        return 0
-    fi
-
-    return 1
-}
-
-# backup_cert() - Create backup before deployment
-# Usage: backup_cert /path/to/cert/directory
-backup_cert() {
-    cert_dir=$1
-    backup_dir="${cert_dir}.backup.$(date +%Y%m%d_%H%M%S)"
-
-    if [ ! -d "$cert_dir" ]; then
-        log "warn" "Certificate directory not found, skipping backup: $cert_dir"
-        return 0
-    fi
-
-    log "info" "Creating backup: $backup_dir"
-    cp -r "$cert_dir" "$backup_dir" 2>/dev/null
-
-    if [ $? -eq 0 ]; then
-        log "info" "Backup created successfully"
-
-        # Keep only last 5 backups
-        backup_parent=$(dirname "$cert_dir")
-        backup_pattern=$(basename "$cert_dir").backup.*
-        ls -dt "$backup_parent/$backup_pattern" 2>/dev/null | tail -n +6 | xargs rm -rf 2>/dev/null
-
-        return 0
-    else
-        log "error" "Failed to create backup"
-        return 1
-    fi
-}
-
-# verify_cert_files() - Validate certificate file integrity
-# Usage: if verify_cert_files /path/to/cert/dir; then ...
-verify_cert_files() {
-    cert_dir=$1
-    required_files="privkey.pem cert.pem fullchain.pem chain.pem"
-    errors=0
-
-    log "info" "Verifying certificate files in $cert_dir"
-
-    for file in $required_files; do
-        file_path="$cert_dir/$file"
-
-        if [ ! -f "$file_path" ]; then
-            log "error" "Missing file: $file"
-            errors=$((errors + 1))
-            continue
-        fi
-
-        file_size=$(stat -f%z "$file_path" 2>/dev/null || stat -c%s "$file_path" 2>/dev/null)
-        if [ -z "$file_size" ] || [ "$file_size" = "0" ]; then
-            log "error" "Empty file: $file"
-            errors=$((errors + 1))
-            continue
-        fi
-
-        log "debug" "File OK: $file (${file_size} bytes)"
-    done
-
-    if [ $errors -gt 0 ]; then
-        log "error" "Certificate verification failed: $errors error(s)"
-        return 1
-    fi
-
-    log "info" "Certificate files verified successfully"
-    return 0
-}
-
-# Test function (called when script is run with 'test' argument)
-test_utils() {
-    log "info" "Testing utility functions..."
-    log "debug" "This is a debug message"
-    log "info" "This is an info message"
-    log "warn" "This is a warning message"
-    log "error" "This is an error message"
-    echo ""
-    log "info" "Utility tests completed"
-}
-
-# If script is run directly with 'test' argument, run tests
-if [ "$1" == "test" ]; then
-    test_utils
-fi

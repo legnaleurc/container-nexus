@@ -1,320 +1,157 @@
-# Automated Let's Encrypt SSL Certificate Management for Synology NAS
+# Automated Let's Encrypt Certificates for Synology NAS
 
-This solution automates Let's Encrypt SSL certificate management on Synology NAS (DSM 7) using acme.sh in a Docker container with Cloudflare DNS-01 challenge.
+Issues and renews Let's Encrypt certificates for any number of domains on a Synology NAS (DSM 7), using acme.sh in a container with the Cloudflare DNS-01 challenge. Certificates are deployed through the DSM web API with acme.sh's built-in `synology_dsm` hook, so DSM updates its own certificate store, the services assigned to each certificate, and reloads its web server.
 
-## Features
+## How It Works
 
-- ✅ Automated certificate renewal (daily checks)
-- ✅ DNS-01 challenge (works behind NAT, no port 80/443 exposure needed)
-- ✅ Cloudflare DNS API integration
-- ✅ Automatic deployment to Synology certificate directories
-- ✅ Intelligent service restart (only restarts running services)
-- ✅ Zero manual intervention after initial setup
-- ✅ Comprehensive logging
+- Each certificate lives in its own folder under `ACME_DATA_PATH` (`<domain>/`, or `<domain>_ecc/` for ECC keys).
+- The acme.sh daemon checks every certificate several times a day and renews those within 30 days of expiry, like certbot's timer.
+- Each certificate remembers its deploy hook and DSM description. After a renewal, acme.sh uploads it to the matching DSM certificate, keeping its default status and service assignments.
+- If a deploy fails after a successful renewal, the daemon retries it on later runs.
 
 ## Prerequisites
 
-- Synology NAS running DSM 7
-- Docker/Container Manager installed
-- Domain name managed on Cloudflare
-- Cloudflare API token with DNS permissions
+- Synology NAS running DSM 7 with Container Manager
+- Domains managed on Cloudflare, and a Cloudflare API token with `Zone:DNS:Edit` and `Zone:Zone:Read` on every zone you use
+- A dedicated DSM account in the `administrators` group for deployments
 
-## Quick Start
+## Setup
 
-### 1. Cloudflare API Token Setup
+1. Create a DSM account for deployments (Control Panel > User & Group) and add it to `administrators`. If 2FA is enforced, enroll the account and keep the base32 secret for `SYNO_TOTP_SECRET`.
 
-1. Login to Cloudflare Dashboard
-2. Go to Profile > API Tokens > Create Token
-3. Create Custom Token with:
-   - **Permissions**: Zone:DNS:Edit, Zone:Zone:Read
-   - **Zone Resources**: Include your specific zone
-4. Copy the token
-
-### 2. Initial Configuration
-
-1. Copy the example environment file:
+2. Create the configuration:
    ```bash
    cp .env.example .env
+   chmod 600 .env
    ```
+   Set `CF_TOKEN`, `EMAIL`, `SYNO_USERNAME`, `SYNO_PASSWORD`, and optionally `SYNO_TOTP_SECRET`.
 
-2. Edit `.env` file with your details:
+3. Create the host directories configured by `ACME_DATA_PATH` and `LOGS_PATH`. Compose does not create missing bind sources.
+
+4. Start the container:
    ```bash
-   CF_TOKEN=your_cloudflare_api_token_here
-   DOMAIN=example.com
-   WILDCARD_DOMAIN=*.example.com
-   EMAIL=your-email@example.com
+   docker compose up -d
+   docker logs acme
    ```
 
-   Note: `CF_ACCOUNT_ID` and `CF_ZONE_ID` are optional - acme.sh auto-detects them from your token.
+The container runs on a bridge network and reaches the DSM web API at `http://host.docker.internal:5000`. Compose maps that name to the NAS with `extra_hosts: host-gateway`, which needs Docker 20.10 or newer (check with `docker version`). The traffic never leaves the NAS, but DSM sees it coming from the Docker gateway address rather than `127.0.0.1`:
 
-3. Keep `SYNO_CERT_ID` empty for now (will set after manual import)
+- If the DSM firewall is enabled with a default deny rule, allow the Docker subnets (often `172.16.0.0/12`) to reach port 5000 (Control Panel > Security > Firewall).
+- Repeated failed logins can get the gateway address blocked by Auto Block (Control Panel > Security > Protection). Unblock it there after fixing the credentials.
+- If DSM redirects HTTP to HTTPS, set `SYNO_SCHEME=https` and `SYNO_PORT=5001`. Certificate verification for `host.docker.internal` then fails unless you also add `HTTPS_INSECURE=1` to the container environment.
 
-### 3. Start the Container
+## Managing Domains
 
-Create the host directories configured by `ACME_DATA_PATH` and `LOGS_PATH` before starting. All bind sources must already exist; Compose will fail instead of creating missing directories. The Synology certificate directory `/usr/syno/etc/certificate` must already exist on the NAS.
-
-```bash
-docker-compose up -d
-```
-
-The container will start in **idle mode** (waiting for initial setup) since no certificate exists yet. Verify it's running:
-```bash
-docker ps
-# You should see the container status as "Up"
-```
-
-Check the logs to confirm it's waiting:
-```bash
-docker logs acme
-```
-
-### 4. Generate Initial Certificate
-
-Run the initial certificate generation script (this is the ONLY script you need to run manually):
+### Add a domain
 
 ```bash
-docker exec acme /scripts/initial-cert.sh
+docker exec acme /scripts/add-domain.sh example.org example.org '*.example.org'
 ```
 
-**Alternative method** (one-off command, requires overriding entrypoint):
-```bash
-docker-compose run --rm --entrypoint /scripts/initial-cert.sh acme
-```
+The first argument is the certificate's description in DSM. The rest are the certificate's domains; the first domain is its primary name. The script issues the certificate, creates it in DSM, and saves the deploy hook for renewals.
 
-This will:
-- Validate your Cloudflare API access
-- Issue a certificate via DNS-01 challenge
-- Display certificate location and next steps
+The description selects which DSM certificate gets replaced, so it must be unique. The scripts refuse a description already used by another certificate managed here, but they cannot see certificates you imported into DSM by hand: check Control Panel > Security > Certificate first, because a DSM certificate with the same description would be overwritten.
 
-### 5. Manual Certificate Import
+Then assign the certificate to services in DSM: Control Panel > Security > Certificate > Settings.
 
-1. Login to DSM: Control Panel > Security > Certificate
-2. Click "Add" > "Add a new certificate"
-3. Select "Import certificate"
-4. Upload the certificate files from the container:
-   - Private Key: `{domain}.key`
-   - Certificate: `{domain}.cer`
-   - Intermediate Certificate: `ca.cer`
-5. Set as "Default certificate"
+To use ECC keys, set `CERT_KEY_LENGTH=ec-256` before adding the domain.
 
-### 6. Configure Auto-Renewal
-
-1. Find your certificate ID:
-   ```bash
-   cat /usr/syno/etc/certificate/_archive/DEFAULT
-   ```
-
-2. Update `.env` file with the certificate ID:
-   ```bash
-   SYNO_CERT_ID=aBc123  # Replace with your actual ID
-   ```
-
-3. Restart the container:
-   ```bash
-   docker-compose restart
-   ```
-
-### 7. Done!
-
-The container will now automatically:
-- Check for certificate renewal daily
-- Renew certificates 30 days before expiry
-- Deploy renewed certificates to Synology
-- Restart services that use the certificate
-
-No further manual intervention needed!
-
-## Monitoring & Maintenance
-
-### Check Certificate Status
+### List domains
 
 ```bash
 docker exec acme acme.sh --list
 ```
 
-### View Container Logs
+The container log also lists each certificate with its expiry, deploy hook, and DSM description at startup.
+
+### Deploy again or change the DSM certificate
 
 ```bash
-docker logs -f acme
+docker exec acme /scripts/deploy-domain.sh --dry-run example.org 'example.org'
+docker exec acme /scripts/deploy-domain.sh example.org 'example.org'
 ```
 
-### View acme.sh Logs
+Without `--create`, the deploy only replaces an existing DSM certificate with that description and fails otherwise. Pass `--rsa` or `--ecc` if both key types exist for the domain.
+
+### Remove a domain
 
 ```bash
-tail -f ./logs/acme.log
+docker exec -it acme /scripts/remove-domain.sh example.org
 ```
 
-### Force Certificate Renewal (Testing)
+This stops renewal and deletes the certificate's folder, including its private key and saved DSM credentials. Add `--revoke` to revoke it with the CA first. Then, in DSM, move any services still using the certificate to another certificate and delete it. The hook does not delete DSM certificates.
+
+### Force a renewal
 
 ```bash
-docker exec acme acme.sh --renew -d example.com --force
+docker exec acme acme.sh --renew -d example.org --force
 ```
 
-### Test Service Restart (Dry Run)
+Add `--ecc` for ECC certificates.
 
-```bash
-docker exec acme /scripts/restart-services.sh --dry-run
-```
+## Migrating From the File-Copy Setup
+
+Earlier versions copied files into `/usr/syno/etc/certificate` and signaled nginx, using `SYNO_CERT_ID` and a single `DOMAIN`. Existing certificates keep renewing after the update, but they reach DSM only after this migration.
+
+1. In DSM (Control Panel > Security > Certificate), note the description of the certificate you imported. Add one with Edit if it has none. Avoid backslashes.
+
+2. Update `.env` from `.env.example`: add the `SYNO_*` API settings and remove `DOMAIN`, `WILDCARD_DOMAIN`, `SYNO_CERT_ID`, `SYNO_CERT_ROOT`, `SYNO_CERT_ARCHIVE`, `SYNO_CERT_DEFAULT`, and `RENEW_CHECK_DAYS`.
+
+3. Recreate the container so the new environment and mounts apply:
+   ```bash
+   docker compose up -d
+   ```
+   The startup log warns about certificates still using the old hook.
+
+4. Check, then deploy to the existing DSM certificate. Do not pass `--create`, so a wrong description fails instead of creating a duplicate:
+   ```bash
+   docker exec acme /scripts/deploy-domain.sh --dry-run example.com '<DSM description>'
+   docker exec acme /scripts/deploy-domain.sh example.com '<DSM description>'
+   ```
+   On success, the old renew hook is removed from the certificate's conf. DSM keeps the certificate's ID, default status, and service assignments.
+
+5. Confirm in DSM that the certificate shows the expected expiry, and that the sites using it serve the new certificate.
+
+6. Delete the backups the old deploy script left inside DSM's certificate store. Each contains a private key. On the NAS over SSH:
+   ```bash
+   ls -d /usr/syno/etc/certificate/_archive/*.backup.*
+   sudo rm -rf /usr/syno/etc/certificate/_archive/*.backup.*
+   ```
+
+## Troubleshooting
+
+### Deploy fails to log in
+
+- Check `SYNO_USERNAME`/`SYNO_PASSWORD`, and that the account is in `administrators`.
+- With 2FA, set `SYNO_TOTP_SECRET`. For a one-off login, pass the current code: `docker exec -e SYNO_OTP_CODE=123456 acme /scripts/deploy-domain.sh ...`.
+- Check that DSM answers on the configured endpoint: `docker exec acme curl -sS 'http://host.docker.internal:5000/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query'`. A timeout usually means the DSM firewall is blocking the Docker subnet.
+- Repeated failures can get the Docker gateway address blocked by Auto Block (Control Panel > Security > Protection).
+
+### "Unable to find certificate"
+
+No DSM certificate has the given description. Fix the description, or pass `--create` to create a new DSM certificate.
+
+### Certificate not issuing
+
+Check that the Cloudflare token covers the domain's zone, and review `./logs/acme.log`. A failed issue leaves the domain's folder behind; remove it with `remove-domain.sh` before running `add-domain.sh` again.
+
+## Security Notes
+
+- `.env` holds the Cloudflare token and DSM password; keep it out of git (it is in `.gitignore`) and `chmod 600`.
+- acme.sh saves the DSM credentials base64-encoded (not encrypted) in each certificate's conf under `ACME_DATA_PATH`. Protect that directory and its backups like the private keys it also holds.
+- The container runs on a bridge network; it reaches the NAS only through the DSM web port.
+- `AUTO_UPGRADE=1` keeps acme.sh and its DSM hook current. Pin the image tag and remove it if you prefer controlled upgrades.
 
 ## File Structure
 
 ```
-/volume1/docker/letsencrypt/
-├── .env.example                  # Environment configuration template
-├── .env                          # Your actual configuration (create from .env.example)
-├── .gitignore                    # Git ignore file (protects secrets)
-├── docker-compose.yml            # Container definition
-├── scripts/
-│   # USER-FACING SCRIPTS (run manually)
-│   ├── initial-cert.sh          # First-run certificate generation
-│
-│   # AUTOMATIC SCRIPTS (run by container)
-│   ├── startup.sh               # Container entrypoint (auto-config)
-│   ├── deploy-to-synology.sh    # Deploy hook (called by acme.sh)
-│
-│   # HELPER SCRIPTS (used by other scripts)
-│   ├── restart-services.sh      # Service restart logic
-│   └── utils.sh                 # Shared utility functions
-├── logs/
-│   └── acme.log                 # Centralized logging
-└── acme-data/                   # Certificate storage (volume mount)
+docker/acme/
+├── .env.example          # Configuration template
+├── compose.yaml          # Container definition
+└── scripts/
+    ├── add-domain.sh     # Issue a certificate and deploy it to DSM
+    ├── deploy-domain.sh  # (Re)deploy a certificate to DSM; migrates old setups
+    ├── remove-domain.sh  # Stop renewing a certificate and delete its files
+    ├── startup.sh        # Entrypoint: status report, then acme.sh daemon
+    └── utils.sh          # Shared helpers
 ```
-
-## Troubleshooting
-
-### Container Shows "Waiting for initial setup"
-
-This is **normal** when you first start the container. The container runs in idle mode until you:
-1. Generate the initial certificate: `docker exec acme /scripts/initial-cert.sh`
-2. Manually import the certificate to DSM
-3. Set `SYNO_CERT_ID` in `.env` and restart
-
-The container stays alive (doesn't restart loop) so you can run `docker exec` commands.
-
-### Certificate Not Generating
-
-1. Check Cloudflare API access:
-   ```bash
-   docker exec acme acme.sh --test-dns dns_cf -d example.com
-   ```
-
-2. Verify CF_TOKEN permissions in Cloudflare Dashboard
-
-3. Check logs for errors:
-   ```bash
-   tail -f ./logs/acme.log
-   ```
-
-### Certificate Not Deploying
-
-1. Verify SYNO_CERT_ID is set correctly:
-   ```bash
-   cat /usr/syno/etc/certificate/_archive/DEFAULT
-   ```
-
-2. Check that the certificate directory exists:
-   ```bash
-   ls -la /usr/syno/etc/certificate/_archive/$SYNO_CERT_ID/
-   ```
-
-3. Manually test deploy hook:
-   ```bash
-   docker exec acme /scripts/deploy-to-synology.sh
-   ```
-
-### Services Not Restarting
-
-1. Check which services are running:
-   ```bash
-   systemctl status nginx
-   ```
-
-2. Test service restart script:
-   ```bash
-   docker exec acme /scripts/restart-services.sh --dry-run
-   ```
-
-3. Manually restart nginx:
-   ```bash
-   systemctl reload nginx
-   ```
-
-## Security Notes
-
-- **.env file**: Contains sensitive API tokens
-  - Create from `.env.example` (never commit `.env` to git)
-  - Protected by `.gitignore` to prevent accidental commits
-  - Set to chmod 600 automatically
-- **Private keys**: Automatically set to chmod 600 during deployment
-- **Cloudflare API Token**: Limited to DNS permissions only, no account-wide access
-- **Certificate backups**: Created before each deployment (last 5 kept)
-- **.gitignore**: Protects secrets, logs, and certificate data from being committed
-
-## Advanced Configuration
-
-### Certificate Authority Server
-
-By default, this setup uses **Let's Encrypt** (no registration required). You can change the CA server in `.env`:
-
-```bash
-CA_SERVER=letsencrypt  # Default - no registration needed
-# CA_SERVER=zerossl     # Requires email registration first
-# CA_SERVER=buypass     # Alternative CA
-```
-
-**Why Let's Encrypt?**
-- No registration required
-- Widely trusted
-- Works immediately with just your email for notifications
-- ZeroSSL (acme.sh's default) requires account registration before issuing certificates
-
-### Alternative Workflow: Using docker-compose run
-
-If you prefer not to have the container running in idle mode during initial setup:
-
-```bash
-# Don't start the service yet
-# docker-compose up -d  # Skip this
-
-# Run initial cert generation as a one-off command
-docker-compose run --rm --entrypoint /scripts/initial-cert.sh acme
-
-# After manual import and setting SYNO_CERT_ID, start the daemon
-docker-compose up -d
-```
-
-This approach doesn't keep a persistent container during setup, but starts the daemon only after everything is configured. However, the recommended workflow is to use `docker-compose up -d` first (container stays in idle mode) then `docker exec` - it's simpler and doesn't require overriding the entrypoint.
-
-### Custom Renewal Check Interval
-
-Edit `.env`:
-```bash
-RENEW_CHECK_DAYS=20  # Renew if less than 20 days until expiry
-```
-
-### Use 4096-bit Keys
-
-Edit `.env`:
-```bash
-CERT_KEY_LENGTH=4096
-```
-
-### Add Additional Services
-
-Edit `scripts/restart-services.sh` and add to the service arrays:
-```bash
-OPTIONAL_SERVICES=(
-    "your-custom-service"
-)
-```
-
-## Support
-
-For issues or questions:
-1. Check logs: `tail -f ./logs/acme.log`
-2. Check Docker logs: `docker logs acme`
-3. Review the plan file for detailed implementation info
-
-## License
-
-This setup script is provided as-is for use with your Synology NAS.
